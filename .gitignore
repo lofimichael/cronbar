@@ -1,0 +1,10 @@
+.build/
+CronBar.app/
+CronBar.dmg
+dist/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+.context/
+.swiftpm/
+Package.resolved
