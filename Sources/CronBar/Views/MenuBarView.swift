@@ -69,7 +69,7 @@ struct MenuBarView: View {
 
     private var upcomingList: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(store.upcoming.prefix(6), id: \.date) { item in
+            ForEach(store.upcoming.prefix(6)) { item in
                 HStack(spacing: 8) {
                     Circle().fill(jobColor(for: item.job)).frame(width: 7, height: 7)
                     VStack(alignment: .leading, spacing: 0) {

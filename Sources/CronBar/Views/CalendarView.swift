@@ -138,10 +138,10 @@ struct CalendarView: View {
                         cell(dayIndex: dayIndex, hour: hour)
                     }
                 }
-                blocks(for: day, dayIndex: dayIndex)
                 if showAgents && store.showLaunchAgentsOverlay {
                     agentBlocks(for: day)
                 }
+                blocks(for: day, dayIndex: dayIndex)
                 nowLine(for: day)
             }
             .frame(maxWidth: .infinity)
@@ -193,46 +193,160 @@ struct CalendarView: View {
         var minute: Int
         var count: Int
         var dayIndex: Int
+        /// Hours spanned when a dense job collapses into one all-day block (>1).
+        var spanHours: Int = 1
+        var endHour: Int { hour + spanHours }
     }
 
-    /// Aggregate dense schedules: a job firing 60× in an hour becomes one block
-    /// labeled "name ×60" instead of an unreadable pile at the hour's top edge.
+    /// Aggregate dense schedules honestly:
+    /// - A job firing across 6+ distinct hours collapses into ONE span block
+    ///   ("Every 15 minutes · all day ×96") instead of a midnight-only stub
+    ///   or a wall of hourly blocks.
+    /// - Otherwise one block per firing hour, labeled "name ×N" when repeated.
     func blockItems(for day: Date, dayIndex: Int) -> [BlockItem] {
+        let cal = Calendar.current
         let occs = occurrences(for: day, dayIndex: dayIndex)
-        var groups: [String: [Occurrence]] = [:]
-        for o in occs {
-            let h = Calendar.current.component(.hour, from: o.date)
-            groups["\(o.job.id)|\(h)", default: []].append(o)
+        var byJob: [UUID: [Occurrence]] = [:]
+        for o in occs { byJob[o.job.id, default: []].append(o) }
+        var items: [BlockItem] = []
+        for (_, jobOccs) in byJob {
+            let sorted = jobOccs.sorted { $0.date < $1.date }
+            guard let first = sorted.first, let last = sorted.last else { continue }
+            let distinctHours = Set(sorted.map { cal.component(.hour, from: $0.date) })
+            if distinctHours.count >= 6 {
+                let fh = cal.component(.hour, from: first.date)
+                let lh = cal.component(.hour, from: last.date)
+                items.append(BlockItem(id: "\(first.job.id)-span-\(dayIndex)", job: first.job,
+                                       hour: fh, minute: cal.component(.minute, from: first.date),
+                                       count: sorted.count, dayIndex: dayIndex,
+                                       spanHours: max(1, lh - fh + 1)))
+            } else {
+                var groups: [Int: [Occurrence]] = [:]
+                for o in sorted { groups[cal.component(.hour, from: o.date), default: []].append(o) }
+                for (_, g) in groups {
+                    let f = g.sorted { $0.date < $1.date }.first!
+                    items.append(BlockItem(id: "\(f.job.id)-\(f.date.timeIntervalSince1970)-\(g.count)",
+                                           job: f.job,
+                                           hour: cal.component(.hour, from: f.date),
+                                           minute: cal.component(.minute, from: f.date),
+                                           count: g.count, dayIndex: dayIndex, spanHours: 1))
+                }
+            }
         }
-        var items = groups.values.map { g in
-            let first = g.sorted { $0.date < $1.date }.first!
-            return BlockItem(id: "\(first.job.id)-\(first.date.timeIntervalSince1970)-\(g.count)",
-                             job: first.job,
-                             hour: Calendar.current.component(.hour, from: first.date),
-                             minute: Calendar.current.component(.minute, from: first.date),
-                             count: g.count, dayIndex: dayIndex)
-        }.sorted { ($0.hour, $0.minute) < ($1.hour, $1.minute) }
-        // Calm calendar: earliest run per job per day only.
-        var seenJobs: Set<UUID> = []
-        items = items.filter { seenJobs.insert($0.job.id).inserted }
-        return items
+        return Array(items.sorted { ($0.hour, $0.minute) < ($1.hour, $1.minute) }.prefix(40))
+    }
+
+    /// Greedy lane assignment so simultaneous blocks sit side-by-side
+    /// instead of stacking garbled on the same cell. Capped at 3 lanes.
+    func assignLanes(_ items: [BlockItem]) -> (lanes: [String: Int], count: Int) {
+        var laneEnds: [Int] = []
+        var lanes: [String: Int] = [:]
+        for item in items {
+            if let idx = laneEnds.firstIndex(where: { $0 <= item.hour }) {
+                lanes[item.id] = idx; laneEnds[idx] = item.endHour
+            } else {
+                lanes[item.id] = laneEnds.count; laneEnds.append(item.endHour)
+            }
+        }
+        return (lanes, max(1, laneEnds.count))
     }
 
     @ViewBuilder
     func blocks(for day: Date, dayIndex: Int) -> some View {
-        ForEach(blockItems(for: day, dayIndex: dayIndex)) { item in
-            blockView(item)
-                .offset(y: CGFloat(item.hour) * cellHeight + CGFloat(item.minute) / 60 * cellHeight * 0.5)
+        GeometryReader { geo in
+            let items = blockItems(for: day, dayIndex: dayIndex)
+            let spans = items.filter { $0.spanHours > 1 }
+            let useComposite = spans.count > 3
+            let regulars = items.filter { $0.spanHours <= 1 }
+            let (lanes, laneCount) = assignLanes(useComposite ? regulars : items)
+            let shownLanes = min(laneCount + (useComposite ? 1 : 0), 4)
+            let laneWidth = geo.size.width / CGFloat(shownLanes)
+            ZStack(alignment: .topLeading) {
+                if useComposite, let first = spans.first {
+                    compositeStrip(count: spans.count, job: first.job, width: laneWidth,
+                                   height: CGFloat(spans.map(\.endHour).max() ?? 24) * cellHeight)
+                }
+                ForEach(useComposite ? regulars : items) { item in
+                    let baseLane = lanes[item.id] ?? 0
+                    let lane = (baseLane + (useComposite ? 1 : 0)) % shownLanes
+                    let y = CGFloat(item.hour) * cellHeight
+                        + (item.spanHours > 1 ? 3 : CGFloat(item.minute) / 60 * cellHeight * 0.5)
+                    blockView(item, width: laneWidth)
+                        .offset(x: CGFloat(lane) * laneWidth, y: y)
+                }
+            }
         }
     }
 
     func blockLabel(_ item: BlockItem) -> String {
         let name = item.job.name
         let short = name.count > 16 ? String(name.prefix(15)) + "…" : name
+        if item.spanHours > 1 { return "\(short) · all day ×\(item.count)" }
         return item.count > 1 ? "\(short) ×\(item.count)" : short
     }
 
-    func blockView(_ item: BlockItem) -> some View {
+    func blockView(_ item: BlockItem, width: CGFloat = 9999) -> some View {
+        Group {
+            if item.spanHours > 1 {
+                spanBlockView(item, width: width)
+            } else {
+                regularBlockView(item, width: width)
+            }
+        }
+    }
+
+    /// When 4+ jobs run all day, one composite strip replaces the pile:
+    /// honest about density, calm to look at. Individual jobs stay in the rail.
+    func compositeStrip(count: Int, job: CronJob, width: CGFloat, height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            RoundedRectangle(cornerRadius: 1.5).fill(Color.secondary).frame(width: 3.5, height: 18)
+            Text("\(count) all-day jobs")
+                .font(.system(size: 9.5, weight: .semibold)).lineLimit(2)
+            Text("e.g. \(job.name)")
+                .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(5)
+        .frame(width: max(40, width - 6), height: max(28, height - 6), alignment: .topLeading)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.45), lineWidth: 1))
+        .help("\(count) jobs run throughout the day. Select one in the list to see its times.")
+        .onTapGesture { store.selection = [job.id] }
+    }
+
+    /// All-day span block: thin labeled strip. Narrow lanes degrade to a count
+    /// badge only (full name lives in the tooltip + selected panel).
+    func spanBlockView(_ occ: BlockItem, width: CGFloat) -> some View {
+        let payload = "\(occ.job.id.uuidString)|\(occ.dayIndex)|\(occ.minute)"
+        let narrow = width < 48
+        return Button {
+            store.selection = [occ.job.id]
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                RoundedRectangle(cornerRadius: 1.5).fill(jobColor(for: occ.job))
+                    .frame(width: 3.5, height: narrow ? 12 : 20)
+                if narrow {
+                    Text("×\(occ.count)").font(.system(size: 10, weight: .bold))
+                } else {
+                    Text(blockLabel(occ))
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(5)
+            .frame(width: max(34, width - 6), height: CGFloat(occ.spanHours) * cellHeight - 6, alignment: .topLeading)
+            .background(jobColor(for: occ.job).opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(jobColor(for: occ.job).opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .draggable(payload)
+        .onDoubleClick { editingJob = occ.job; showingEditor = true }
+        .help("\(occ.job.schedule.expression) — runs \(occ.count)× across the day. Drag to reschedule, double-click to edit.")
+    }
+
+    func regularBlockView(_ item: BlockItem, width: CGFloat) -> some View {
         let occ = item
         let payload = "\(occ.job.id.uuidString)|\(occ.dayIndex)|\(occ.minute)" 
         return Button {
@@ -242,12 +356,15 @@ struct CalendarView: View {
                 RoundedRectangle(cornerRadius: 1.5).fill(jobColor(for: occ.job)).frame(width: 3.5)
                 Text(blockLabel(occ))
                     .font(.system(size: 11, weight: .semibold))
-                    .lineLimit(1)
+                    .lineLimit(occ.spanHours > 1 ? 3 : 1)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.primary)
             .padding(.horizontal, 5)
-            .frame(height: 28)
+            .frame(width: max(44, width - 6),
+                   height: occ.spanHours > 1 ? CGFloat(occ.spanHours) * cellHeight - 6 : 28,
+                   alignment: .topLeading)
             .background(jobColor(for: occ.job).opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(jobColor(for: occ.job).opacity(0.35), lineWidth: 1))
             .shadow(radius: 1, y: 1)
@@ -257,9 +374,7 @@ struct CalendarView: View {
         .onDoubleClick {
             editingJob = occ.job; showingEditor = true
         }
-        .help(occ.count > 1 ? "\(occ.job.schedule.expression) — runs \(occ.count)× this hour. Drag to reschedule, double-click to edit." : "\(occ.job.schedule.expression) — drag to reschedule, double-click to edit")
-        .padding(.horizontal, 2)
-        .frame(maxWidth: .infinity)
+        .help(occ.spanHours > 1 ? "\(occ.job.schedule.expression) — runs \(occ.count)× across the day. Drag to reschedule, double-click to edit." : (occ.count > 1 ? "\(occ.job.schedule.expression) — runs \(occ.count)× this hour. Drag to reschedule, double-click to edit." : "\(occ.job.schedule.expression) — drag to reschedule, double-click to edit"))
     }
 
     struct AgentOccurrence: Identifiable {
@@ -284,6 +399,12 @@ struct CalendarView: View {
         return out
     }
 
+    func shortAgentLabel(_ label: String) -> String {
+        let parts = label.split(separator: ".").map(String.init)
+        let base = parts.count > 2 ? parts.dropFirst().joined(separator: ".") : label
+        return base.count > 20 ? String(base.prefix(19)) + "…" : base
+    }
+
     @ViewBuilder
     func agentBlocks(for day: Date) -> some View {
         var perLabel: [String: Int] = [:]
@@ -296,7 +417,7 @@ struct CalendarView: View {
             let hour = Calendar.current.component(.hour, from: occ.date)
             HStack(spacing: 3) {
                 Image(systemName: "gearshape").font(.system(size: 7))
-                Text(occ.label).font(.system(size: 8)).lineLimit(1)
+                Text(shortAgentLabel(occ.label)).font(.system(size: 8)).lineLimit(1)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.secondary)
@@ -358,7 +479,7 @@ struct CalendarView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("UPCOMING").font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 5) {
-                    ForEach(store.upcoming.prefix(8), id: \.date) { item in
+                    ForEach(store.upcoming.prefix(8)) { item in
                         HStack(spacing: 6) {
                             Circle().fill(jobColor(for: item.job)).frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 0) {
@@ -378,8 +499,8 @@ struct CalendarView: View {
                     Divider()
                     Text("SELECTED").font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundStyle(.secondary)
                     Text(selected.name).font(.headline).lineLimit(1)
-                    Text(selected.schedule.expression).font(.system(size: 11, design: .monospaced))
-                    Text(selected.schedule.humanDescription).font(.caption).foregroundStyle(.secondary)
+                    Text(selected.schedule.humanDescription).font(.callout.weight(.medium))
+                    Text(selected.schedule.expression).font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary)
                     Text(selected.command).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(3)
                     HStack {
                         Button("Edit…") { editingJob = selected; showingEditor = true }.controlSize(.small)

@@ -310,7 +310,7 @@ public struct CronSchedule: Equatable, Sendable {
                         comps.hour = h; comps.minute = m; comps.second = 0
                         if let c = calendar.date(from: comps), range.contains(c) {
                             results.append(c)
-                            if results.count > 500 { return results }
+                            if results.count > 5000 { return results }
                         }
                     }
                 }

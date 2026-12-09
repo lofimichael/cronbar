@@ -225,3 +225,12 @@ final class WorkshopLibraryTests: XCTestCase {
         }
     }
 }
+
+final class UpcomingDedupeTests: XCTestCase {
+    @MainActor
+    func testUpcomingHasUniqueJobNames() {
+        let store = CronStore()
+        let names = store.upcoming.map(\.job.name)
+        XCTAssertEqual(Set(names).count, names.count, "upcoming rail must not repeat a job name: \(names)")
+    }
+}

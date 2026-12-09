@@ -128,17 +128,26 @@ public final class CronStore: ObservableObject {
         }.min(by: { $0.1 < $1.1 })?.0
     }
 
-    public var upcoming: [(job: CronJob, date: Date)] {
+    public struct Upcoming: Identifiable {
+        public var id: String
+        public var job: CronJob
+        public var date: Date
+    }
+
+    public var upcoming: [Upcoming] {
         var pairs: [(CronJob, Date)] = []
         for job in jobs where job.isEnabled {
             for date in job.schedule.nextRuns(after: Date(), count: 3) {
                 pairs.append((job, date))
             }
         }
-        // One entry per job (its soonest firing) — glance surfaces must not repeat
-        // the same every-minute job nine times (persona-review P0).
-        var seen: Set<UUID> = []
-        return pairs.sorted { $0.1 < $1.1 }.filter { seen.insert($0.0.id).inserted }.prefix(12).map { (job: $0.0, date: $0.1) }
+        // One entry per job NAME (its soonest firing) — glance surfaces must not
+        // repeat identical names ("sleep" x3) or the same job nine times.
+        var seen: Set<String> = []
+        return pairs.sorted { $0.1 < $1.1 }
+            .filter { seen.insert($0.0.name.lowercased().trimmingCharacters(in: .whitespaces)).inserted }
+            .prefix(12)
+            .map { Upcoming(id: "\($0.0.id)-\($0.1.timeIntervalSince1970)", job: $0.0, date: $0.1) }
     }
 
     // MARK: Loading / saving
