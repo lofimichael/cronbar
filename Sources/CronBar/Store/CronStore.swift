@@ -55,7 +55,11 @@ public enum CronView: String, CaseIterable, Identifiable {
 /// (with backup), keeps an undo stack, and publishes transient toasts.
 @MainActor
 public final class CronStore: ObservableObject {
-    @Published public var document: CrontabDocument = CrontabDocument()
+    @Published public var document: CrontabDocument = CrontabDocument() {
+        didSet { refreshUpcomingCache() }
+    }
+    /// Cached glance data (recomputed only when the document changes, never per render).
+    @Published public private(set) var upcoming: [Upcoming] = []
     @Published public var selection: Set<UUID> = []
     @Published public var view: CronView = .jobs
     @Published public var filterText: String = ""
@@ -90,7 +94,7 @@ public final class CronStore: ObservableObject {
         reloadFromService()
         // Screenshot/demo hook: CRONBAR_VIEW=calendar|jobs|history|health|templates|launchAgents|backups
         if let raw = ProcessInfo.processInfo.environment["CRONBAR_VIEW"],
-           let v = CronView(rawValue: raw) {
+           let v = CronView(rawValue: raw) ?? CronView.allCases.first(where: { $0.rawValue.lowercased() == raw.lowercased() }) {
             view = v
         }
         if ProcessInfo.processInfo.environment["CRONBAR_PALETTE"] == "1" {
@@ -121,12 +125,7 @@ public final class CronStore: ObservableObject {
 
     public var healthIssues: [HealthIssue] { HealthChecker.check(document: document) }
 
-    public var nextRunJob: CronJob? {
-        jobs.filter(\.isEnabled).compactMap { j -> (CronJob, Date)? in
-            guard let n = j.schedule.nextRun(after: Date()) else { return nil }
-            return (j, n)
-        }.min(by: { $0.1 < $1.1 })?.0
-    }
+    public var nextRunJob: CronJob? { upcoming.first?.job }
 
     public struct Upcoming: Identifiable {
         public var id: String
@@ -134,17 +133,18 @@ public final class CronStore: ObservableObject {
         public var date: Date
     }
 
-    public var upcoming: [Upcoming] {
+    func refreshUpcomingCache() {
         var pairs: [(CronJob, Date)] = []
+        let now = Date()
         for job in jobs where job.isEnabled {
-            for date in job.schedule.nextRuns(after: Date(), count: 3) {
+            for date in job.schedule.nextRuns(after: now, count: 3) {
                 pairs.append((job, date))
             }
         }
         // One entry per job NAME (its soonest firing) — glance surfaces must not
         // repeat identical names ("sleep" x3) or the same job nine times.
         var seen: Set<String> = []
-        return pairs.sorted { $0.1 < $1.1 }
+        upcoming = pairs.sorted { $0.1 < $1.1 }
             .filter { seen.insert($0.0.name.lowercased().trimmingCharacters(in: .whitespaces)).inserted }
             .prefix(12)
             .map { Upcoming(id: "\($0.0.id)-\($0.1.timeIntervalSince1970)", job: $0.0, date: $0.1) }

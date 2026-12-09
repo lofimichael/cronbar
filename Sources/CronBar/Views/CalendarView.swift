@@ -10,6 +10,8 @@ struct CalendarView: View {
     @State private var editingJob: CronJob?
     @State private var showingEditor = false
     @State private var agents: [LaunchAgentInfo] = []
+    @State private var weekCache: [Int: [BlockItem]] = [:]
+    @State private var weekAgents: [Int: [AgentOccurrence]] = [:]
     @State private var showAgents = true
 
     static func mondayOfWeek(containing date: Date) -> Date {
@@ -39,7 +41,9 @@ struct CalendarView: View {
             sidePanel
                 .frame(minWidth: 220, idealWidth: 250, maxWidth: 320, maxHeight: .infinity)
         }
-        .onAppear { agents = LaunchAgentService.listUserAgents() }
+        .onAppear { agents = LaunchAgentService.listUserAgents(); refreshWeek() }
+        .onChange(of: weekStart) { _ in refreshWeek() }
+        .onChange(of: store.jobs) { _ in refreshWeek() }
         .sheet(isPresented: $showingEditor) {
             JobEditorView(job: editingJob) { saved in if editingJob == nil { store.addJob(saved) } else { store.updateJob(saved) } }
                 .environmentObject(store)
@@ -139,7 +143,7 @@ struct CalendarView: View {
                     }
                 }
                 if showAgents && store.showLaunchAgentsOverlay {
-                    agentBlocks(for: day)
+                    agentBlocks(dayIndex: dayIndex)
                 }
                 blocks(for: day, dayIndex: dayIndex)
                 nowLine(for: day)
@@ -168,24 +172,6 @@ struct CalendarView: View {
 
     // MARK: Blocks
 
-    struct Occurrence: Identifiable {
-        var id: String { "\(job.id)-\(date.timeIntervalSince1970)" }
-        var job: CronJob
-        var date: Date
-        var dayIndex: Int
-    }
-
-    func occurrences(for day: Date, dayIndex: Int) -> [Occurrence] {
-        let cal = Calendar.current
-        let start = cal.startOfDay(for: day)
-        let end = cal.date(byAdding: .day, value: 1, to: start) ?? start
-        return store.jobs.filter(\.isEnabled).flatMap { job -> [Occurrence] in
-            job.schedule.occurrences(in: start...end, calendar: cal)
-                .filter { cal.isDate($0, inSameDayAs: day) }
-                .map { Occurrence(job: job, date: $0, dayIndex: dayIndex) }
-        }
-    }
-
     struct BlockItem: Identifiable {
         var id: String
         var job: CronJob
@@ -198,42 +184,47 @@ struct CalendarView: View {
         var endHour: Int { hour + spanHours }
     }
 
-    /// Aggregate dense schedules honestly:
-    /// - A job firing across 6+ distinct hours collapses into ONE span block
-    ///   ("Every 15 minutes · all day ×96") instead of a midnight-only stub
-    ///   or a wall of hourly blocks.
-    /// - Otherwise one block per firing hour, labeled "name ×N" when repeated.
+    /// Aggregate dense schedules from schedule FIELDS only — no per-firing Date
+    /// construction (an every-minute job is 1440 Dates/day; field math is O(1)).
+    /// Counts are exact except on DST-transition days, where a skipped/repeated
+    /// hour can be off by that hour's firings. Acceptable for a glance calendar.
     func blockItems(for day: Date, dayIndex: Int) -> [BlockItem] {
         let cal = Calendar.current
-        let occs = occurrences(for: day, dayIndex: dayIndex)
-        var byJob: [UUID: [Occurrence]] = [:]
-        for o in occs { byJob[o.job.id, default: []].append(o) }
         var items: [BlockItem] = []
-        for (_, jobOccs) in byJob {
-            let sorted = jobOccs.sorted { $0.date < $1.date }
-            guard let first = sorted.first, let last = sorted.last else { continue }
-            let distinctHours = Set(sorted.map { cal.component(.hour, from: $0.date) })
-            if distinctHours.count >= 6 {
-                let fh = cal.component(.hour, from: first.date)
-                let lh = cal.component(.hour, from: last.date)
-                items.append(BlockItem(id: "\(first.job.id)-span-\(dayIndex)", job: first.job,
-                                       hour: fh, minute: cal.component(.minute, from: first.date),
-                                       count: sorted.count, dayIndex: dayIndex,
-                                       spanHours: max(1, lh - fh + 1)))
+        for job in store.jobs where job.isEnabled {
+            let sched = job.schedule
+            guard !sched.isReboot, sched.dayMatches(day, calendar: cal) else { continue }
+            let hours = sched.hour.values.sorted()
+            let minutes = sched.minute.values.sorted()
+            guard let firstHour = hours.first, let lastHour = hours.last,
+                  let firstMinute = minutes.first else { continue }
+            if hours.count >= 6 {
+                items.append(BlockItem(id: "\(job.id)-span-\(dayIndex)", job: job,
+                                       hour: firstHour, minute: firstMinute,
+                                       count: hours.count * minutes.count, dayIndex: dayIndex,
+                                       spanHours: max(1, lastHour - firstHour + 1)))
             } else {
-                var groups: [Int: [Occurrence]] = [:]
-                for o in sorted { groups[cal.component(.hour, from: o.date), default: []].append(o) }
-                for (_, g) in groups {
-                    let f = g.sorted { $0.date < $1.date }.first!
-                    items.append(BlockItem(id: "\(f.job.id)-\(f.date.timeIntervalSince1970)-\(g.count)",
-                                           job: f.job,
-                                           hour: cal.component(.hour, from: f.date),
-                                           minute: cal.component(.minute, from: f.date),
-                                           count: g.count, dayIndex: dayIndex, spanHours: 1))
+                for h in hours {
+                    items.append(BlockItem(id: "\(job.id)-\(dayIndex)-\(h)", job: job,
+                                           hour: h, minute: firstMinute,
+                                           count: minutes.count, dayIndex: dayIndex, spanHours: 1))
                 }
             }
         }
         return Array(items.sorted { ($0.hour, $0.minute) < ($1.hour, $1.minute) }.prefix(40))
+    }
+
+    /// Recompute the whole week once (on appear / week change / jobs change),
+    /// never during layout. Rendering reads the cache only.
+    func refreshWeek() {
+        var blocks: [Int: [BlockItem]] = [:]
+        var agentsByDay: [Int: [AgentOccurrence]] = [:]
+        for (idx, day) in weekDays.enumerated() {
+            blocks[idx] = blockItems(for: day, dayIndex: idx)
+            agentsByDay[idx] = agentOccurrences(for: day)
+        }
+        weekCache = blocks
+        weekAgents = agentsByDay
     }
 
     /// Greedy lane assignment so simultaneous blocks sit side-by-side
@@ -254,7 +245,7 @@ struct CalendarView: View {
     @ViewBuilder
     func blocks(for day: Date, dayIndex: Int) -> some View {
         GeometryReader { geo in
-            let items = blockItems(for: day, dayIndex: dayIndex)
+            let items = weekCache[dayIndex] ?? []
             let spans = items.filter { $0.spanHours > 1 }
             let useComposite = spans.count > 3
             let regulars = items.filter { $0.spanHours <= 1 }
@@ -406,9 +397,9 @@ struct CalendarView: View {
     }
 
     @ViewBuilder
-    func agentBlocks(for day: Date) -> some View {
+    func agentBlocks(dayIndex: Int) -> some View {
         var perLabel: [String: Int] = [:]
-        let capped = agentOccurrences(for: day).filter { occ in
+        let capped = (weekAgents[dayIndex] ?? []).filter { occ in
             let n = perLabel[occ.label, default: 0]
             perLabel[occ.label] = n + 1
             return n < 2
